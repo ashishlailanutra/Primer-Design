@@ -1,0 +1,228 @@
+"""Offline unit tests. Run with:  pytest -q
+
+Most tests use a stand-in for Primer3 so they need no internet and no primer3-py install.
+The final test runs real Primer3 on a short pasted sequence and is skipped if primer3-py is missing.
+"""
+import random
+import sys
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import primer_design as pdz  # noqa: E402
+
+
+# ------------------------------------------------------------------ helpers
+def fake_result(pairs):
+    """Build a dict shaped like primer3's output. pairs = [(l_start, l_len, r_end, r_len, penalty), ...]."""
+    res = {"PRIMER_PAIR_NUM_RETURNED": len(pairs)}
+    for i, (ls, ll, re_, rl, pen) in enumerate(pairs):
+        res.update({
+            f"PRIMER_LEFT_{i}": (ls, ll), f"PRIMER_RIGHT_{i}": (re_, rl),
+            f"PRIMER_LEFT_{i}_SEQUENCE": "A" * ll, f"PRIMER_RIGHT_{i}_SEQUENCE": "T" * rl,
+            f"PRIMER_LEFT_{i}_TM": 60.0, f"PRIMER_RIGHT_{i}_TM": 60.1,
+            f"PRIMER_LEFT_{i}_GC_PERCENT": 55.0, f"PRIMER_RIGHT_{i}_GC_PERCENT": 52.0,
+            f"PRIMER_LEFT_{i}_SELF_ANY_TH": 3.0, f"PRIMER_RIGHT_{i}_SELF_ANY_TH": 4.0,
+            f"PRIMER_LEFT_{i}_SELF_END_TH": 1.0, f"PRIMER_RIGHT_{i}_SELF_END_TH": 0.0,
+            f"PRIMER_PAIR_{i}_PRODUCT_SIZE": re_ - ls + 1, f"PRIMER_PAIR_{i}_COMPL_END_TH": 0.0,
+            f"PRIMER_PAIR_{i}_PENALTY": pen,
+        })
+    return res
+
+
+class FakePrimer3:
+    """Returns queued results from bindings.design_primers and records the arguments it was given."""
+    def __init__(self, *results):
+        self.queue, self.calls = list(results), []
+        self.bindings = self
+
+    def design_primers(self, seq_args, global_args):
+        self.calls.append((seq_args, global_args))
+        return self.queue.pop(0)
+
+
+# ------------------------------------------------------------------ pure functions
+def test_clean_sequence():
+    assert pdz.clean_sequence(" acg u\nTn ") == "ACGTTN"
+    with pytest.raises(ValueError):
+        pdz.clean_sequence("ACGTXYZ")
+    with pytest.raises(ValueError):
+        pdz.clean_sequence("   ")
+
+
+def test_pick_accession_prefers_highest_nm():
+    text = "NM_004324, NM_004324.1, NM_004324.2, BC014175, NM_004324.4, NM_004324.3"
+    assert pdz.pick_accession(text) == "NM_004324.4"
+    assert pdz.pick_accession("BC014175.2") == "BC014175.2"
+    assert pdz.pick_accession("NM_002046.7") == "NM_002046.7"
+    with pytest.raises(ValueError):
+        pdz.pick_accession("  ")
+
+
+def test_presets_are_consistent():
+    for name, p in pdz.PRESETS.items():
+        assert p["size"][0] <= p["size"][1] <= p["size"][2], name
+        assert p["tm"][0] <= p["tm"][1] <= p["tm"][2], name
+        assert p["gc"][0] < p["gc"][1] and p["product"][0] < p["product"][1], name
+    assert pdz.PRESETS["qPCR"]["product"][1] < pdz.PRESETS["PCR"]["product"][0]   # qPCR amplicons are shorter
+
+
+def test_build_global_args_maps_preset():
+    g = pdz.build_global_args(pdz.PRESETS["qPCR"], 7)
+    assert g["PRIMER_NUM_RETURN"] == 7
+    assert (g["PRIMER_MIN_SIZE"], g["PRIMER_OPT_SIZE"], g["PRIMER_MAX_SIZE"]) == (18, 20, 21)
+    assert g["PRIMER_PRODUCT_SIZE_RANGE"] == [[70, 200]]
+
+
+def test_relax_preset_is_wider():
+    p = pdz.PRESETS["qPCR"]
+    r = pdz.relax_preset(p)
+    assert r["tm"][0] < p["tm"][0] and r["tm"][2] > p["tm"][2]
+    assert r["gc"][0] < p["gc"][0] and r["size"][2] > p["size"][2]
+
+
+def test_junction_flags():
+    # forward primer 10..29 (0-based), junction after base 20 -> primer spans it
+    assert pdz.junction_flags(10, 20, 100, 20, [20]) == (True, True)
+    # reverse primer occupies 81..100; junction after base 90 -> spans
+    assert pdz.junction_flags(10, 20, 100, 20, [90]) == (True, True)
+    # junction between the primers: amplicon has it, neither primer spans it
+    assert pdz.junction_flags(10, 20, 100, 20, [50]) == (False, True)
+    # junction outside the amplicon
+    assert pdz.junction_flags(10, 20, 100, 20, [150]) == (False, False)
+    assert pdz.junction_flags(10, 20, 100, 20, []) == (False, False)
+
+
+def test_results_to_dataframe_coordinates():
+    df = pdz.results_to_dataframe(fake_result([(28, 19, 275, 19, 0.5)]))
+    row = df.iloc[0]
+    assert (row["Fwd start"], row["Fwd stop"], row["Fwd len"]) == (29, 47, 19)
+    assert (row["Rev start"], row["Rev stop"], row["Rev len"]) == (276, 258, 19)
+    assert row["Product (bp)"] == 275 - 28 + 1
+    assert pdz.SPAN_COL not in df.columns
+
+
+def test_rank_pairs_junction_modes():
+    res = fake_result([(10, 20, 100, 20, 0.1), (10, 20, 100, 20, 0.5), (10, 20, 100, 20, 0.9)])
+    df = pdz.results_to_dataframe(res, junctions=[], include_junction=True)
+    df[pdz.JUNCTION_COL] = [False, True, True]            # pair 2 and 3 have a junction in the amplicon
+    ranked = pdz.rank_pairs(df.copy(), "prefer", 3, True)
+    assert list(ranked["Penalty"]) == [0.5, 0.9, 0.1]       # junction pairs first, then by penalty
+    assert list(ranked["Pair"]) == [1, 2, 3]
+    required = pdz.rank_pairs(df.copy(), "require", 5, True)
+    assert len(required) == 2 and required[pdz.JUNCTION_COL].all()
+    df[pdz.JUNCTION_COL] = False
+    with pytest.raises(RuntimeError):
+        pdz.rank_pairs(df.copy(), "require", 5, True)
+
+
+def test_email_is_required(monkeypatch):
+    class DummyEntrez:
+        email = None
+    monkeypatch.setattr(pdz, "Entrez", DummyEntrez)
+    monkeypatch.delenv("NCBI_EMAIL", raising=False)
+    with pytest.raises(ValueError):
+        pdz.configure_entrez(None)
+    with pytest.raises(ValueError):
+        pdz.configure_entrez("your_email@example.com")
+    pdz.configure_entrez("real.person@lab.org")
+    assert DummyEntrez.email == "real.person@lab.org"
+    monkeypatch.setenv("NCBI_EMAIL", "env.person@lab.org")
+    pdz.configure_entrez(None)
+    assert DummyEntrez.email == "env.person@lab.org"
+
+
+def test_read_sequence_file_takes_first_record(tmp_path):
+    f = tmp_path / "x.fasta"
+    f.write_text(">one\nACGT\nACGT\n>two\nGGGG\n")
+    assert pdz.read_sequence_file(str(f)) == "ACGTACGT"
+
+
+# ------------------------------------------------------------------ orchestration with stand-in Primer3
+SEQ = "ACGT" * 100
+
+
+def test_design_pipeline_with_fake_primer3(monkeypatch):
+    fake = FakePrimer3(fake_result([(10, 20, 150, 20, 0.2), (30, 20, 170, 20, 0.1)]))
+    monkeypatch.setattr(pdz, "primer3", fake)
+    result = pdz.design(sequence=SEQ, mode="qPCR", n_return=2)
+    assert len(result.table) == 2 and not result.relaxed
+    assert any("exon annotation" in w for w in result.warnings)       # raw sequence has no exons
+    assert pdz.JUNCTION_COL not in result.table.columns
+    assert fake.calls[0][1]["PRIMER_NUM_RETURN"] == 2                  # no junction ranking -> no extra pairs requested
+
+
+def test_design_relaxes_once_then_succeeds(monkeypatch):
+    empty = {"PRIMER_PAIR_NUM_RETURNED": 0}
+    fake = FakePrimer3(empty, fake_result([(10, 22, 150, 22, 0.3)]))
+    monkeypatch.setattr(pdz, "primer3", fake)
+    result = pdz.design(sequence=SEQ, mode="qPCR", n_return=1)
+    assert result.relaxed and len(fake.calls) == 2
+    assert fake.calls[1][1]["PRIMER_MAX_SIZE"] > fake.calls[0][1]["PRIMER_MAX_SIZE"]
+    assert any("relaxed" in w for w in result.warnings)
+
+
+def test_design_raises_when_nothing_found(monkeypatch):
+    empty = {"PRIMER_PAIR_NUM_RETURNED": 0, "PRIMER_LEFT_EXPLAIN": "x"}
+    monkeypatch.setattr(pdz, "primer3", FakePrimer3(empty, empty))
+    with pytest.raises(RuntimeError):
+        pdz.design(sequence=SEQ, mode="PCR")
+    monkeypatch.setattr(pdz, "primer3", FakePrimer3(empty))
+    with pytest.raises(RuntimeError):                                   # relax disabled -> single call
+        pdz.design(sequence=SEQ, mode="PCR", relax_if_empty=False)
+
+
+def test_design_input_validation():
+    with pytest.raises(ValueError):
+        pdz.design(mode="bad", sequence=SEQ)
+    with pytest.raises(ValueError):
+        pdz.design(sequence=SEQ, junction_mode="maybe")
+    with pytest.raises(ValueError):
+        pdz.design(sequence=SEQ, overrides={"nonsense": 1})
+    with pytest.raises(ValueError):
+        pdz.design()                                                    # nothing to design for
+
+
+def test_target_region_is_validated(monkeypatch):
+    monkeypatch.setattr(pdz, "primer3", FakePrimer3(fake_result([(10, 20, 150, 20, 0.2)])))
+    with pytest.raises(ValueError):
+        pdz.design(sequence=SEQ, target_region=(100, 50))
+    with pytest.raises(ValueError):
+        pdz.design(sequence=SEQ, target_region=(1, len(SEQ) + 10))
+
+
+def test_save_table_and_summary(tmp_path, monkeypatch):
+    monkeypatch.setattr(pdz, "primer3", FakePrimer3(fake_result([(10, 20, 150, 20, 0.2)])))
+    result = pdz.design(sequence=SEQ, mode="qPCR", n_return=1)
+    path = pdz.save_table(result, "BAX/test gene", outdir=str(tmp_path / "out"))
+    assert Path(path).exists() and "BAX_test_gene_qPCR_primers.csv" in path
+    assert "BEST qPCR PAIR" in pdz.best_pair_summary(result)
+    assert isinstance(pd.read_csv(path), pd.DataFrame)
+
+
+def test_cli_requires_a_template(capsys):
+    with pytest.raises(SystemExit) as e:
+        pdz.main([])
+    assert e.value.code == 2
+
+
+def test_cli_reports_errors_without_traceback(capsys):
+    assert pdz.main(["--sequence", "ACGTXX"]) == 1
+    assert "invalid characters" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ real Primer3 (skipped if not installed)
+def test_real_primer3_on_pasted_sequence():
+    pytest.importorskip("primer3")
+    rng = random.Random(7)
+    seq = "".join(rng.choice("ACGT") for _ in range(700))
+    result = pdz.design(sequence=seq, mode="PCR", n_return=5, overrides={"product": (200, 500)})
+    t, p = result.table, result.preset
+    assert len(t) >= 1
+    assert t["Fwd len"].between(p["size"][0], p["size"][2]).all()
+    assert t["Rev len"].between(p["size"][0], p["size"][2]).all()
+    assert t["Fwd Tm"].between(p["tm"][0] - 1, p["tm"][2] + 1).all()
+    assert t["Rev GC%"].between(p["gc"][0] - 1, p["gc"][1] + 1).all()
+    assert t["Product (bp)"].between(200, 500).all()
