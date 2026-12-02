@@ -1,1 +1,464 @@
+#!/usr/bin/env python3
+"""primer_design.py - qPCR / PCR primer design for any gene (Primer3 + NCBI Entrez).
 
+Fetches a RefSeq mRNA (or uses your own sequence), designs primer pairs with Primer3 using a
+qPCR or PCR preset, ranks qPCR pairs by exon-junction position, and reports length, Tm, GC%,
+self-complementarity and product size for forward and reverse primers.
+
+Command line:
+    python primer_design.py --gene BAX --mode qPCR --email you@lab.org
+    python primer_design.py --accession NM_004324.4 --mode PCR --product 300 800
+    python primer_design.py --fasta my_gene.fasta --mode qPCR
+
+As a library (e.g. in the notebook):
+    from primer_design import design
+    result = design(accession="NM_004324.4", mode="qPCR", email="you@lab.org")
+    result.table
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+
+import pandas as pd
+
+# Network / thermodynamics libraries are imported defensively so the module can be imported
+# (and its pure functions unit-tested) even if they are not installed.
+try:
+    import primer3
+except ImportError:  # pragma: no cover
+    primer3 = None
+try:
+    from Bio import Entrez, SeqIO
+except ImportError:  # pragma: no cover
+    Entrez = SeqIO = None
+
+__version__ = "1.0.0"
+
+PLACEHOLDER_EMAILS = {"", "your_email@example.com", "you@example.com", "you@lab.org"}
+JUNCTION_COL = "Exon junction in amplicon"
+SPAN_COL = "Primer spans junction"
+
+# size = (min, opt, max) bases | tm = (min, opt, max) deg C | gc = (min, max) % | product = (min, max) bp
+PRESETS = {
+    "qPCR": dict(size=(18, 20, 21), tm=(59.0, 60.0, 61.0), gc=(50.0, 60.0), product=(70, 200),
+                 tm_diff=1.0, poly_x=3, end_gc=3),
+    "PCR": dict(size=(18, 22, 30), tm=(55.0, 60.0, 65.0), gc=(40.0, 60.0), product=(300, 1000),
+                tm_diff=3.0, poly_x=4, end_gc=4),
+}
+
+
+# ----------------------------------------------------------------------------------------
+# Sequence helpers
+# ----------------------------------------------------------------------------------------
+def clean_sequence(seq: str) -> str:
+    """Upper-case, strip whitespace, convert U->T and validate (A, C, G, T, N only)."""
+    s = "".join(str(seq).split()).upper().replace("U", "T")
+    if not s:
+        raise ValueError("The sequence is empty.")
+    bad = sorted(set(s) - set("ACGTN"))
+    if bad:
+        raise ValueError(f"The sequence contains invalid characters: {bad}")
+    return s
+
+
+def read_sequence_file(path: str) -> str:
+    """Read the first record of a FASTA file (or a plain sequence file)."""
+    seq, headers = [], 0
+    with open(path) as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                headers += 1
+                if headers > 1:
+                    break
+                continue
+            seq.append(line)
+    return "".join(seq)
+
+
+def pick_accession(text: str) -> str:
+    """From one accession or a comma/space separated list, return one (highest-version NM_ preferred)."""
+    accs = [a.strip() for a in re.split(r"[,;\s]+", text) if a.strip()]
+    if not accs:
+        raise ValueError("No accession given.")
+    nm = [a for a in accs if a.startswith("NM_")]
+    nm.sort(key=lambda a: int(a.split(".")[1]) if "." in a and a.split(".")[1].isdigit() else 0)
+    return nm[-1] if nm else accs[0]
+
+
+# ----------------------------------------------------------------------------------------
+# NCBI access
+# ----------------------------------------------------------------------------------------
+def configure_entrez(email: str | None = None, api_key: str | None = None) -> None:
+    """Set the NCBI contact email (required) and optional API key from arguments or environment."""
+    if Entrez is None:
+        raise ImportError("Biopython is required: pip install biopython")
+    email = (email or os.environ.get("NCBI_EMAIL", "")).strip()
+    if email in PLACEHOLDER_EMAILS:
+        raise ValueError("NCBI requires a real email address. Pass --email or set the NCBI_EMAIL environment variable.")
+    Entrez.email = email
+    key = api_key or os.environ.get("NCBI_API_KEY")
+    if key:
+        Entrez.api_key = key
+
+
+def fetch_genbank(acc_or_id: str):
+    """Download one GenBank record (GenBank format, so exon features are available)."""
+    handle = Entrez.efetch(db="nuccore", id=acc_or_id, rettype="gb", retmode="text")
+    try:
+        return SeqIO.read(handle, "genbank")
+    finally:
+        handle.close()
+
+
+def fetch_refseq_mrna(gene: str | None, organism: str, accession: str | None = None):
+    """Return the GenBank record for an accession, or the best RefSeq mRNA (NM_ preferred) for a gene."""
+    if accession:
+        return fetch_genbank(pick_accession(accession))
+    if not gene:
+        raise ValueError("Provide a gene symbol, an accession or a sequence.")
+    term = f"{gene}[Gene Name] AND {organism}[Organism] AND srcdb_refseq[PROP] AND biomol_mrna[PROP]"
+    handle = Entrez.esearch(db="nuccore", term=term, retmax=10)
+    ids = Entrez.read(handle)["IdList"]
+    handle.close()
+    if not ids:
+        raise ValueError(f"No RefSeq mRNA found for gene '{gene}' in {organism}; check the symbol/organism.")
+    records = [fetch_genbank(i) for i in ids]
+    records.sort(key=lambda r: (not r.id.startswith("NM_"), r.id))
+    return records[0]
+
+
+def exon_junctions(record) -> list[int]:
+    """0-based index of the last base of every exon except the last (transcript coordinates)."""
+    exons = sorted((f for f in record.features if f.type == "exon"), key=lambda f: int(f.location.start))
+    return [int(f.location.end) - 1 for f in exons[:-1]]
+
+
+# ----------------------------------------------------------------------------------------
+# Primer3
+# ----------------------------------------------------------------------------------------
+def build_global_args(preset: dict, n_return: int) -> dict:
+    return {
+        "PRIMER_TASK": "generic",
+        "PRIMER_PICK_LEFT_PRIMER": 1,
+        "PRIMER_PICK_RIGHT_PRIMER": 1,
+        "PRIMER_NUM_RETURN": n_return,
+        "PRIMER_MIN_SIZE": preset["size"][0], "PRIMER_OPT_SIZE": preset["size"][1], "PRIMER_MAX_SIZE": preset["size"][2],
+        "PRIMER_MIN_TM": preset["tm"][0], "PRIMER_OPT_TM": preset["tm"][1], "PRIMER_MAX_TM": preset["tm"][2],
+        "PRIMER_MIN_GC": preset["gc"][0], "PRIMER_MAX_GC": preset["gc"][1],
+        "PRIMER_PAIR_MAX_DIFF_TM": preset["tm_diff"],
+        "PRIMER_PRODUCT_SIZE_RANGE": [list(preset["product"])],
+        "PRIMER_MAX_POLY_X": preset["poly_x"],
+        "PRIMER_MAX_END_GC": preset["end_gc"],
+        "PRIMER_GC_CLAMP": 1,
+        "PRIMER_MAX_SELF_ANY": 5, "PRIMER_MAX_SELF_END": 3,
+        "PRIMER_SALT_MONOVALENT": 50.0, "PRIMER_SALT_DIVALENT": 1.5,
+        "PRIMER_DNTP_CONC": 0.6, "PRIMER_DNA_CONC": 250.0,
+    }
+
+
+def relax_preset(preset: dict) -> dict:
+    """Slightly wider Tm / GC / size limits, used once if the strict preset finds nothing."""
+    return {**preset,
+            "size": (18, 21, 27),
+            "tm": (preset["tm"][0] - 2, preset["tm"][1], preset["tm"][2] + 2),
+            "gc": (40.0, 65.0),
+            "tm_diff": max(preset["tm_diff"], 2.0)}
+
+
+def run_primer3(template: str, seq_id: str, preset: dict, n_return: int,
+                target_region: tuple[int, int] | None = None, relax_if_empty: bool = True):
+    """Run Primer3. Returns (raw result, preset actually used, relaxed flag)."""
+    if primer3 is None:
+        raise ImportError("primer3-py is required: pip install primer3-py")
+    seq_args = {"SEQUENCE_ID": seq_id, "SEQUENCE_TEMPLATE": template}
+    if target_region:
+        start, end = target_region
+        if not (1 <= start < end <= len(template)):
+            raise ValueError(f"target_region must satisfy 1 <= start < end <= {len(template)}.")
+        seq_args["SEQUENCE_INCLUDED_REGION"] = [start - 1, end - start + 1]
+
+    res = primer3.bindings.design_primers(seq_args, build_global_args(preset, n_return))
+    used, relaxed = preset, False
+    if res["PRIMER_PAIR_NUM_RETURNED"] == 0 and relax_if_empty:
+        used, relaxed = relax_preset(preset), True
+        res = primer3.bindings.design_primers(seq_args, build_global_args(used, n_return))
+    if res["PRIMER_PAIR_NUM_RETURNED"] == 0:
+        raise RuntimeError(
+            "No primer pairs found. Primer3 explanation - "
+            f"left: {res.get('PRIMER_LEFT_EXPLAIN')} | right: {res.get('PRIMER_RIGHT_EXPLAIN')} | "
+            f"pair: {res.get('PRIMER_PAIR_EXPLAIN')}. Widen the product size or Tm/GC limits.")
+    return res, used, relaxed
+
+
+def junction_flags(l_start: int, l_len: int, r_end: int, r_len: int, junctions) -> tuple[bool, bool]:
+    """(primer spans an exon-exon junction, a junction lies inside the amplicon). 0-based coordinates."""
+    l_stop = l_start + l_len - 1
+    r_stop = r_end - r_len + 1
+    spans = any(l_start <= j < l_stop for j in junctions) or any(r_stop <= j < r_end for j in junctions)
+    inside = any(l_start <= j < r_end for j in junctions)
+    return spans, inside
+
+
+def results_to_dataframe(res: dict, junctions=(), include_junction: bool = False) -> pd.DataFrame:
+    rows = []
+    for i in range(res["PRIMER_PAIR_NUM_RETURNED"]):
+        l_start, l_len = res[f"PRIMER_LEFT_{i}"]       # 0-based start of the forward primer
+        r_end, r_len = res[f"PRIMER_RIGHT_{i}"]        # 0-based position of the reverse primer's 5' end
+        row = {
+            "Pair": i + 1,
+            "Fwd seq (5'->3')": res[f"PRIMER_LEFT_{i}_SEQUENCE"],
+            "Fwd len": l_len,
+            "Fwd start": l_start + 1,
+            "Fwd stop": l_start + l_len,
+            "Fwd Tm": round(res[f"PRIMER_LEFT_{i}_TM"], 2),
+            "Fwd GC%": round(res[f"PRIMER_LEFT_{i}_GC_PERCENT"], 2),
+            "Rev seq (5'->3')": res[f"PRIMER_RIGHT_{i}_SEQUENCE"],
+            "Rev len": r_len,
+            "Rev start": r_end + 1,
+            "Rev stop": r_end - r_len + 2,
+            "Rev Tm": round(res[f"PRIMER_RIGHT_{i}_TM"], 2),
+            "Rev GC%": round(res[f"PRIMER_RIGHT_{i}_GC_PERCENT"], 2),
+            "Product (bp)": res[f"PRIMER_PAIR_{i}_PRODUCT_SIZE"],
+            "Fwd self-compl": round(res[f"PRIMER_LEFT_{i}_SELF_ANY_TH"], 1),
+            "Rev self-compl": round(res[f"PRIMER_RIGHT_{i}_SELF_ANY_TH"], 1),
+            "Fwd 3' self-compl": round(res[f"PRIMER_LEFT_{i}_SELF_END_TH"], 1),
+            "Rev 3' self-compl": round(res[f"PRIMER_RIGHT_{i}_SELF_END_TH"], 1),
+            "Pair dimer (3')": round(res[f"PRIMER_PAIR_{i}_COMPL_END_TH"], 1),
+            "Penalty": round(res[f"PRIMER_PAIR_{i}_PENALTY"], 3),      # lower = better
+        }
+        if include_junction:
+            row[SPAN_COL], row[JUNCTION_COL] = junction_flags(l_start, l_len, r_end, r_len, junctions)
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def rank_pairs(df: pd.DataFrame, junction_mode: str, n_return: int, use_junction: bool) -> pd.DataFrame:
+    """Order pairs (junction pairs first when requested), keep n_return, renumber."""
+    if use_junction:
+        if junction_mode == "require":
+            df = df[df[JUNCTION_COL]]
+            if df.empty:
+                raise RuntimeError("No pair has an exon junction in the amplicon. "
+                                   "Use junction_mode='prefer' or widen the product size.")
+        df = df.sort_values([JUNCTION_COL, "Penalty"], ascending=[False, True], kind="stable")
+    df = df.head(n_return).reset_index(drop=True)
+    df["Pair"] = range(1, len(df) + 1)
+    return df
+
+
+# ----------------------------------------------------------------------------------------
+# Main design routine
+# ----------------------------------------------------------------------------------------
+@dataclass
+class DesignResult:
+    table: pd.DataFrame
+    seq_id: str
+    template_length: int
+    n_junctions: int
+    mode: str
+    preset: dict
+    relaxed: bool = False
+    warnings: list = field(default_factory=list)
+
+    @property
+    def best(self) -> pd.Series:
+        return self.table.iloc[0]
+
+
+def design(gene: str | None = None, organism: str = "Homo sapiens", accession: str | None = None,
+           sequence: str | None = None, mode: str = "qPCR", n_return: int = 10,
+           target_region: tuple[int, int] | None = None, junction_mode: str = "prefer",
+           overrides: dict | None = None, relax_if_empty: bool = True,
+           email: str | None = None, api_key: str | None = None) -> DesignResult:
+    """Design primers for a gene symbol, a RefSeq accession, or a pasted sequence."""
+    if mode not in PRESETS:
+        raise ValueError(f"mode must be one of {list(PRESETS)}")
+    if junction_mode not in ("prefer", "require", "off"):
+        raise ValueError("junction_mode must be 'prefer', 'require' or 'off'")
+    overrides = overrides or {}
+    unknown = set(overrides) - set(PRESETS[mode])
+    if unknown:
+        raise ValueError(f"Unknown override keys {sorted(unknown)}; allowed: {sorted(PRESETS[mode])}")
+    preset = {**PRESETS[mode], **overrides}
+
+    warnings, junctions = [], []
+    if sequence:
+        seq_id, template = "user_sequence", clean_sequence(sequence)
+    else:
+        if not (gene or accession):
+            raise ValueError("Provide a gene symbol, an accession or a sequence.")
+        configure_entrez(email, api_key)
+        record = fetch_refseq_mrna(gene, organism, accession)
+        seq_id, template = record.id, clean_sequence(str(record.seq))
+        junctions = exon_junctions(record)
+
+    use_junction = mode == "qPCR" and junction_mode != "off"
+    if use_junction and not junctions:
+        warnings.append("No exon annotation available, so exon-junction ranking was skipped.")
+        use_junction = False
+    if preset["product"][1] > len(template):
+        warnings.append("Maximum product size is longer than the template; it is limited by sequence length.")
+
+    n_ask = n_return * 10 if use_junction else n_return    # ask for more so we can rank by junction
+    res, used, relaxed = run_primer3(template, seq_id, preset, n_ask, target_region, relax_if_empty)
+    if relaxed:
+        warnings.append(f"No pairs met the {mode} preset; limits were relaxed once: {used}")
+
+    table = results_to_dataframe(res, junctions, include_junction=use_junction)
+    table = rank_pairs(table, junction_mode, n_return, use_junction)
+    return DesignResult(table, seq_id, len(template), len(junctions), mode, used, relaxed, warnings)
+
+
+# ----------------------------------------------------------------------------------------
+# Reporting and extra checks
+# ----------------------------------------------------------------------------------------
+def compact_view(df: pd.DataFrame) -> pd.DataFrame:
+    cols = ["Pair", "Fwd seq (5'->3')", "Fwd len", "Fwd Tm", "Fwd GC%", "Rev seq (5'->3')", "Rev len",
+            "Rev Tm", "Rev GC%", "Product (bp)", "Penalty", JUNCTION_COL]
+    return df[[c for c in cols if c in df.columns]]
+
+
+def best_pair_summary(result: DesignResult) -> str:
+    b = result.best
+    fs, rs = b["Fwd seq (5'->3')"], b["Rev seq (5'->3')"]
+    lines = [f"=== BEST {result.mode} PAIR ({result.seq_id}) ===",
+             f"{'':<10}{'Sequence (5->3)':<28}{'Len':<5}{'Start':<7}{'Stop':<7}{'Tm':<7}{'GC%':<7}",
+             f"{'Forward':<10}{fs:<28}{b['Fwd len']:<5}{b['Fwd start']:<7}{b['Fwd stop']:<7}{b['Fwd Tm']:<7}{b['Fwd GC%']:<7}",
+             f"{'Reverse':<10}{rs:<28}{b['Rev len']:<5}{b['Rev start']:<7}{b['Rev stop']:<7}{b['Rev Tm']:<7}{b['Rev GC%']:<7}",
+             f"Product length: {b['Product (bp)']} bp"]
+    if JUNCTION_COL in b.index:
+        lines.append(f"Exon junction in amplicon: {bool(b[JUNCTION_COL])} | primer spans junction: {bool(b[SPAN_COL])}")
+    return "\n".join(lines)
+
+
+def save_table(result: DesignResult, label: str, outdir: str = "output") -> str:
+    os.makedirs(outdir, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", label or "sequence")
+    path = os.path.join(outdir, f"{safe}_{result.mode}_primers.csv")
+    result.table.to_csv(path, index=False)
+    return path
+
+
+def check_primer(seq: str) -> dict:
+    """Independent length / GC / Tm / secondary-structure check for any primer."""
+    if primer3 is None:
+        raise ImportError("primer3-py is required: pip install primer3-py")
+    seq = clean_sequence(seq)
+    kw = dict(mv_conc=50, dv_conc=1.5, dntp_conc=0.6, dna_conc=250)
+    out = {"length": len(seq),
+           "GC%": round(100 * (seq.count("G") + seq.count("C")) / len(seq), 2),
+           "Tm (primer3)": round(primer3.calc_tm(seq, **kw), 2),
+           "hairpin dG (kcal/mol)": round(primer3.calc_hairpin(seq, **kw).dg / 1000, 2),
+           "homodimer dG (kcal/mol)": round(primer3.calc_homodimer(seq, **kw).dg / 1000, 2)}
+    try:
+        from Bio.SeqUtils import MeltingTemp as mt
+        out["Tm (NN, Biopython)"] = round(mt.Tm_NN(seq, Na=50, Mg=1.5, dNTPs=0.6, dnac1=250), 2)
+    except ImportError:
+        pass
+    return out
+
+
+def blast_primer(seq: str, organism: str = "Homo sapiens", max_hits: int = 5) -> list:
+    """Rough specificity check by BLAST against RefSeq RNA (slow). Confirm in NCBI Primer-BLAST."""
+    from Bio.Blast import NCBIWWW, NCBIXML
+    handle = NCBIWWW.qblast("blastn", "refseq_rna", seq, entrez_query=f"{organism}[Organism]",
+                            word_size=7, expect=1000, hitlist_size=max_hits, megablast=False)
+    record = NCBIXML.read(handle)
+    return [(a.title[:90], hsp.align_length, hsp.identities) for a in record.alignments for hsp in a.hsps[:1]]
+
+
+# ----------------------------------------------------------------------------------------
+# Command line
+# ----------------------------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="primer_design",
+        description="Design qPCR or PCR primers for any gene with Primer3 and NCBI RefSeq.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="examples:\n"
+               "  python primer_design.py --gene BAX --mode qPCR --email you@lab.org\n"
+               "  python primer_design.py --accession NM_004324.4 --mode PCR --product 300 800\n"
+               "  python primer_design.py --fasta my_gene.fasta --mode qPCR --tm 58 60 62\n")
+    src = p.add_argument_group("template (give one of gene / accession / sequence / fasta)")
+    src.add_argument("--gene", help="gene symbol, e.g. BAX")
+    src.add_argument("--organism", default="Homo sapiens")
+    src.add_argument("--accession", help="RefSeq accession, e.g. NM_004324.4 (a list is accepted; best NM_ is used)")
+    src.add_argument("--sequence", help="raw nucleotide sequence")
+    src.add_argument("--fasta", help="path to a FASTA file (first record is used)")
+    p.add_argument("--mode", choices=list(PRESETS), default="qPCR")
+    p.add_argument("--n-return", type=int, default=10, help="number of primer pairs to report")
+    p.add_argument("--target-region", type=int, nargs=2, metavar=("START", "END"),
+                   help="restrict primers to this 1-based region of the template")
+    p.add_argument("--junction-mode", choices=["prefer", "require", "off"], default="prefer",
+                   help="qPCR only: rank/require pairs with an exon junction in the amplicon")
+    ov = p.add_argument_group("override preset values")
+    ov.add_argument("--size", type=int, nargs=3, metavar=("MIN", "OPT", "MAX"), help="primer length")
+    ov.add_argument("--tm", type=float, nargs=3, metavar=("MIN", "OPT", "MAX"), help="primer Tm (deg C)")
+    ov.add_argument("--gc", type=float, nargs=2, metavar=("MIN", "MAX"), help="primer GC %%")
+    ov.add_argument("--product", type=int, nargs=2, metavar=("MIN", "MAX"), help="amplicon size (bp)")
+    ov.add_argument("--tm-diff", type=float, help="max Tm difference between forward and reverse")
+    p.add_argument("--no-relax", action="store_true", help="do not relax limits if no pair is found")
+    p.add_argument("--blast", action="store_true", help="BLAST the best pair (slow, rough check)")
+    p.add_argument("--email", help="NCBI contact email (or set NCBI_EMAIL)")
+    p.add_argument("--api-key", help="NCBI API key (or set NCBI_API_KEY)")
+    p.add_argument("--outdir", default="output", help="folder for the CSV file")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    return p
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not (args.gene or args.accession or args.sequence or args.fasta):
+        parser.error("provide one of --gene, --accession, --sequence or --fasta")
+
+    overrides = {}
+    for key in ("size", "tm", "gc", "product", "tm_diff"):
+        value = getattr(args, key)
+        if value is not None:
+            overrides[key] = tuple(value) if isinstance(value, list) else value
+    try:
+        sequence = args.sequence or (read_sequence_file(args.fasta) if args.fasta else None)
+        result = design(gene=args.gene, organism=args.organism, accession=args.accession, sequence=sequence,
+                        mode=args.mode, n_return=args.n_return,
+                        target_region=tuple(args.target_region) if args.target_region else None,
+                        junction_mode=args.junction_mode, overrides=overrides,
+                        relax_if_empty=not args.no_relax, email=args.email, api_key=args.api_key)
+    except (ValueError, RuntimeError, ImportError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Mode: {result.mode} | template {result.seq_id} ({result.template_length} nt, "
+          f"{result.n_junctions} exon junctions)\nSettings: {result.preset}")
+    for w in result.warnings:
+        print(f"Warning: {w}")
+    print()
+    print(compact_view(result.table).to_string(index=False))
+    print()
+    print(best_pair_summary(result))
+    path = save_table(result, args.gene or args.accession or os.path.splitext(os.path.basename(args.fasta or ""))[0],
+                      args.outdir)
+    print(f"\nFull table saved to: {path}")
+
+    best = result.best
+    print("\n=== Independent check of best pair ===")
+    print("Forward:", check_primer(best["Fwd seq (5'->3')"]))
+    print("Reverse:", check_primer(best["Rev seq (5'->3')"]))
+    if args.blast:
+        print("\n=== BLAST (hit, aligned length, identities) ===")
+        for name, s in (("Forward", best["Fwd seq (5'->3')"]), ("Reverse", best["Rev seq (5'->3')"])):
+            print(f"\n{name}: {s}")
+            for hit in blast_primer(s, args.organism):
+                print("  ", hit)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
